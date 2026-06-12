@@ -32,7 +32,7 @@ The current build uses an ESP32-U style board with an external antenna, a small 
 
 Even though the main feature is voice communication, this project is also a handheld ESP32 Wi-Fi controller platform. Because each unit has buttons, a display, audio, battery power, ESP-NOW, and normal Wi-Fi capability, the same hardware can be reused to control other Wi-Fi or IoT projects.
 
-Future uses could include controlling RC cars, robots, lights, remote sensors, or any custom ESP32/IoT device that accepts ESP-NOW, Wi-Fi UDP/TCP, MQTT, HTTP, or another wireless command protocol. The walkie casing becomes more like a rugged handheld controller with a built-in voice channel.
+The firmware now includes an `RCAR` app for controlling an RC/tank-style drivetrain. The black walkie can drive two MG996-style continuous-rotation servos from GPIO1/GPIO3, while the grey walkie can act as the handheld controller over ESP-NOW. The walkie casing becomes more like a rugged handheld controller with a built-in voice channel.
 
 <p align="center">
   <img src="Assets/readme/both-walkies-second.jpg" alt="Second side-by-side photo of both ESP32 walkie talkies" width="900">
@@ -108,6 +108,17 @@ Default ESP-NOW peer MAC addresses:
 - Black walkie: `A4:F0:0F:66:D2:D0`
 - Grey walkie: `A4:F0:0F:67:BA:1C`
 
+### RC Car Expansion Pins
+
+The black walkie exposes GPIO1 and GPIO3 for the `RCAR` app:
+
+| RC car signal | Black walkie GPIO | Notes |
+| --- | ---: | --- |
+| Left drivetrain servo signal | GPIO1 / UART0 TX | 50 Hz PWM signal in `RCAR` mode |
+| Right drivetrain servo signal | GPIO3 / UART0 RX | 50 Hz PWM signal in `RCAR` mode |
+
+GPIO1/GPIO3 are UART0 pins, so they are only taken over by PWM when the `RCAR` app is active. They are signal pins only; do not power MG996 servos from the ESP32 3.3 V pin. Use a separate 5 to 6 V servo supply capable of the motor current, and connect the servo ground to the walkie/ESP32 ground.
+
 ## Internal Build: Grey Walkie
 
 <p align="center">
@@ -161,7 +172,8 @@ Current firmware features:
 - Link detection with heartbeat packets and an RSSI-based signal meter.
 - Adaptive weak-link redundancy that sends an extra copy of each audio frame when the link quality is low or unknown.
 - Six physical push buttons per walkie: PTT, OK/select, top-left, top-right, bottom-left, and bottom-right.
-- Apps menu with `TX WIFI`, `RX WIFI`, `TEXT`, `BUTTON CTRL`, `LIGHTS`, and `KID MODE`.
+- Apps menu with `RCAR`, `BUTTON CTRL`, `LIGHTS`, and `KID MODE`.
+- `RCAR` app with black-walkie Web Server mode and grey-to-black Walkie controller mode.
 - Settings menu for audio limiting, low-battery limiting, speaker boost, mic boost, mic cut, flash usage, memory usage, and CPU overlay.
 - Settings rows for firmware version display and onboard log dumping.
 - Light playground for experimenting with the LED and 3.3 V laser module through strobe, target, rate, constant-on, and preset pattern modes.
@@ -169,7 +181,6 @@ Current firmware features:
 
 Planned or experimental firmware ideas:
 
-- RC car control mode using the walkie buttons as a handheld controller over ESP-NOW or Wi-Fi.
 - Wi-Fi talk mode where a walkie can connect to a normal Wi-Fi network instead of only peer-to-peer ESP-NOW.
 - TX-to-computer mode for sending microphone audio or control packets from the walkie to a computer.
 - RX-from-computer mode for receiving audio, commands, or messages from a computer and playing/showing them on the walkie.
@@ -179,7 +190,8 @@ Planned or experimental firmware ideas:
 
 - Main PTT screen with device name, battery icon, voltage, channel number, link state, volume, laser state, signal meter, RX activity, and PTT activity.
 - Channel display formatted as `< CH XX >` to show that top-left/top-right can change through the 20 logical channels.
-- Apps menu with `TX WIFI`, `RX WIFI`, `TEXT`, `BUTTON CTRL`, `LIGHTS`, and `KID MODE`.
+- Apps menu with only functional apps: `RCAR`, `BUTTON CTRL`, `LIGHTS`, and `KID MODE`.
+- `RCAR` menu with `WEB SERVER` and `WALKIE` modes. Web Server mode starts an open Wi-Fi AP named `ESP32-Tank` on the black walkie and serves a joystick page at `http://192.168.4.1`. Walkie mode lets the grey walkie control the black walkie's left/right servos over ESP-NOW.
 - Settings page with audio limiting, low-battery limiting, speaker boost, mic boost, mic cut, flash usage, memory usage, CPU overlay, firmware version, and log dump.
 - Lights app/light playground with strobe, target selection, rate, constant LED, constant 3.3 V laser, and preset patterns.
 - Kid mode locked to channel 1, with OK held for 2 seconds to exit.
@@ -320,12 +332,12 @@ The firmware includes several processing steps to make ESP-NOW voice more unders
 
 | Path | Purpose |
 | --- | --- |
-| `main/main.c` | Main application state, board selection, GPIO, ADC, ESP-NOW, I2S setup, FreeRTOS tasks, buttons, menus, lights, heartbeat, scan, capture, playback, and resource stats |
+| `main/main.c` | Main application state, board selection, GPIO, ADC, ESP-NOW, I2S setup, RC car PWM/web/control mode, FreeRTOS tasks, buttons, menus, lights, heartbeat, scan, capture, playback, and resource stats |
 | `main/walkie_audio.c` | Microphone cleanup, gain, ADPCM encode/decode, playback scaling, and packet-loss concealment helpers |
 | `main/walkie_audio.h` | Audio API shared with the main application |
 | `main/walkie_display.c` | SSD1306 OLED driver, framebuffer drawing, fonts, and all UI screens |
 | `main/walkie_display.h` | Display API |
-| `main/walkie_types.h` | Shared board, UI, settings, lights, and snapshot structures |
+| `main/walkie_types.h` | Shared board, UI, RC car, settings, lights, and snapshot structures |
 | `main/Kconfig.projbuild` | Menuconfig options for black/grey board profiles, MAC addresses, and RF channel |
 | `partitions.csv` | Custom ESP-IDF partition table with the app partition and 512 KB onboard `fieldlog` SPIFFS log storage |
 | `sdkconfig.defaults` | Default ESP-IDF project settings |
@@ -393,17 +405,17 @@ The firmware targets the ESP32 at 240 MHz with 4 MB flash. A recent build of thi
 
 | Resource | Approximate usage |
 | --- | ---: |
-| Firmware app image | 827 KiB |
-| App partition used | 55 percent |
-| App partition free | 673 KiB |
-| Flash code | 590 KB |
-| Flash data | 119 KB |
-| Static DRAM | 43 KB |
-| Static DRAM remaining | 138 KB |
+| Firmware app image | 917 KiB |
+| App partition used | 61 percent |
+| App partition free | 583 KiB |
+| Flash code | 686 KB |
+| Flash data | 144 KB |
+| Static DRAM | 45 KB |
+| Static DRAM remaining | 136 KB |
 | IRAM | 90 KB |
 | IRAM remaining | 41 KB |
 
-Most of the flash usage comes from ESP-IDF Wi-Fi, ESP-NOW, networking, and support libraries, not from the walkie application code itself.
+Most of the flash usage comes from ESP-IDF Wi-Fi, ESP-NOW, HTTP server, networking, and support libraries, not from the walkie application code itself.
 
 The CPU runs at a fixed 240 MHz in the current configuration because dynamic power management is disabled. The CPU percentage shown in the UI is a firmware activity/debug indicator, not a clock-speed readout.
 
@@ -419,6 +431,8 @@ Estimated current draw:
 | Receiving voice at about 50 percent volume | 180 to 270 mA |
 | PTT transmit with LED on, no speaker playback | 180 to 280 mA |
 | Busy worst case with RX audio, LED, laser, and high Wi-Fi activity | 250 to 400 mA or more |
+| RC car mode, excluding servo motor power | Similar to Wi-Fi/ESP-NOW active modes |
+| MG996 servo drivetrain power | Can be hundreds of mA to multiple amps depending on load/stall |
 
 Estimated runtime from a 2000 mAh cell:
 
@@ -438,6 +452,7 @@ Approximate subsystem draw:
 - LED: about 13 mA.
 - Laser: about 3 mA.
 - Speaker amplifier at 50 percent volume: roughly 50 to 90 mA average for loud voice, with higher peaks depending on speaker impedance and output level.
+- MG996 drivetrain servos: power separately from a high-current 5 to 6 V rail; the walkie GPIOs provide control signals only.
 
 ## Bill of Materials
 
@@ -458,6 +473,7 @@ Approximate subsystem draw:
 | 2 | LEDs | PTT/status/lights output |
 | 2 | 3.3 V laser modules | Manual and lights-app output |
 | 12 | Momentary push buttons | Six per walkie: PTT, OK, top-left, top-right, bottom-left, bottom-right |
+| 2 | MG996-style continuous-rotation servo motors | Optional RC car drivetrain controlled by the black walkie's GPIO1/GPIO3 outputs |
 | 4 | Battery divider resistors | Black: 100k/100k, grey: 220k/220k |
 | 1 set | Thin silicone wire | Thin wire is much easier to route inside the casing |
 | 1 set | Heat-shrink tubing/tape | Insulation and strain relief |
@@ -519,10 +535,10 @@ If your wiring differs, add a new board profile instead of hardcoding changes ov
 ## Future Work
 
 - Continue tuning long-range ESP-NOW voice using the onboard field logs, signal meter, redundancy counters, antenna placement, and outdoor range tests.
-- Build the planned RC car control mode so the walkie can act as a handheld ESP32 controller, not just a voice radio.
+- Expand the RC car app with finer speed steps, steering presets, and telemetry from the vehicle side.
 - Expand the Wi-Fi app modes for computer audio, remote control, or IoT experiments over normal Wi-Fi networks.
 - Experiment with full-duplex voice later. The ESP32 already has separate I2S microphone and speaker paths, but the radio protocol would need collision handling before both walkies can talk at the same time reliably.
-- Turn the remaining app-menu prototypes into real features such as text messages, button-control packets, and richer Wi-Fi tools.
+- Add more functional apps only when they have real behavior, keeping the main app carousel focused instead of crowded with placeholders.
 
 ## License
 

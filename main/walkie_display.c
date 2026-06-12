@@ -482,17 +482,9 @@ static void draw_box_label(walkie_display_t *display,
 static void app_lines(int idx, bool side, const char **line1, const char **line2)
 {
     switch (idx) {
-    case APP_TX_WIFI:
-        *line1 = "TX";
-        *line2 = side ? NULL : "WIFI";
-        break;
-    case APP_RX_WIFI:
-        *line1 = "RX";
-        *line2 = side ? NULL : "WIFI";
-        break;
-    case APP_TEXT:
-        *line1 = side ? "TXT" : "TEXT";
-        *line2 = side ? NULL : "ONLY";
+    case APP_RCAR:
+        *line1 = side ? "CAR" : "RCAR";
+        *line2 = NULL;
         break;
     case APP_BUTTONS:
         *line1 = "BTN";
@@ -507,6 +499,54 @@ static void app_lines(int idx, bool side, const char **line1, const char **line2
         *line2 = side ? NULL : "MODE";
         break;
     }
+}
+
+/**
+ * Draw the RC car app.
+ *
+ * The RC app has its own tiny state machine. MENU lets the user choose between
+ * Web Server mode and Walkie mode. WEB is only useful on the black walkie with
+ * GPIO1/GPIO3 connected to the servo inputs. WALKIE lets the grey unit act as a
+ * controller and the black unit act as the servo receiver.
+ */
+static void draw_rcar_app(walkie_display_t *display, const walkie_ui_snapshot_t *snapshot)
+{
+    char speed[20];
+    const bool is_black = strcmp(snapshot->device_label, "BLACK") == 0;
+
+    fb_clear(display);
+    draw_top_bar(display, snapshot);
+    fb_draw_frame(display, 8, 17, 112, 34);
+
+    if (snapshot->extra.rcar_mode == RCAR_MODE_WEB) {
+        draw_centered_text(display, 8, 112, 27, "RCAR WEB", FONT_BODY);
+        draw_centered_text(display, 8, 112, 39, snapshot->extra.rcar_web_running ? "AP ESP32-TANK" : "STARTING", FONT_BODY);
+        draw_centered_text(display, 8, 112, 49, "HTTP 192.168.4.1", FONT_SMALL);
+        draw_bottom_nav3(display, "BACK", "", "");
+        oled_flush(display);
+        return;
+    }
+
+    if (snapshot->extra.rcar_mode == RCAR_MODE_WALKIE) {
+        draw_centered_text(display, 8, 112, 27, is_black ? "RCAR RX" : "RCAR CTRL", FONT_BODY);
+        draw_centered_text(display, 8, 112, 39, snapshot->link_on ? "LINK ON" : "LINK OFF", FONT_BODY);
+        snprintf(speed, sizeof(speed), "L%+d R%+d", snapshot->extra.rcar_left_speed, snapshot->extra.rcar_right_speed);
+        draw_centered_text(display, 8, 112, 49, speed, FONT_SMALL);
+        draw_bottom_nav3(display, "OK BACK", is_black ? "PWM" : "DRIVE", "");
+        oled_flush(display);
+        return;
+    }
+
+    draw_centered_text(display, 8, 112, 27, "RCAR", FONT_BODY);
+    if (snapshot->extra.rcar_select_index == RCAR_SELECT_WEB) {
+        draw_centered_text(display, 8, 112, 39, "< WEB SERVER >", FONT_BODY);
+        draw_centered_text(display, 8, 112, 49, is_black ? "AP + PWM" : "BLACK ONLY", FONT_SMALL);
+    } else {
+        draw_centered_text(display, 8, 112, 39, "< WALKIE >", FONT_BODY);
+        draw_centered_text(display, 8, 112, 49, is_black ? "SERVO RX" : "BUTTON CTRL", FONT_SMALL);
+    }
+    draw_bottom_nav3(display, "BACK", "MODE", "OK");
+    oled_flush(display);
 }
 
 /**
@@ -624,26 +664,6 @@ static void draw_scanning_screen(walkie_display_t *display, const walkie_ui_snap
     fb_draw_text(display, center_x(FONT_LARGE, "SCAN"), 31, "SCAN", FONT_LARGE);
     snprintf(channel, sizeof(channel), "CH %02d", snapshot->current_channel);
     fb_draw_text(display, center_x(FONT_BODY, channel), 43, channel, FONT_BODY);
-    oled_flush(display);
-}
-
-/**
- * Draw a simple placeholder/info panel for non-custom app screens.
- *
- * TX WIFI, RX WIFI, and TEXT currently use this lightweight panel until those
- * app modes get deeper behavior.
- */
-static void draw_panel_app(walkie_display_t *display,
-                           const walkie_ui_snapshot_t *snapshot,
-                           const char *line1,
-                           const char *line2)
-{
-    fb_clear(display);
-    draw_top_bar(display, snapshot);
-    fb_draw_frame(display, 4, 18, 120, 33);
-    fb_draw_text(display, 12, 31, line1, FONT_BODY);
-    fb_draw_text(display, 12, 44, line2, FONT_BODY);
-    draw_bottom_nav3(display, "BACK", "", "");
     oled_flush(display);
 }
 
@@ -1097,14 +1117,8 @@ void walkie_display_redraw(walkie_display_t *display, const walkie_ui_snapshot_t
     case MODE_APP_VIEW:
     default:
         switch (snapshot->selected_app) {
-        case APP_TX_WIFI:
-            draw_panel_app(display, snapshot, "TX WIFI", "SEND READY");
-            break;
-        case APP_RX_WIFI:
-            draw_panel_app(display, snapshot, "RX WIFI", "SCAN WAIT");
-            break;
-        case APP_TEXT:
-            draw_panel_app(display, snapshot, "TEXT ONLY", "TYPE...");
+        case APP_RCAR:
+            draw_rcar_app(display, snapshot);
             break;
         case APP_BUTTONS:
             draw_buttons_app(display, snapshot);

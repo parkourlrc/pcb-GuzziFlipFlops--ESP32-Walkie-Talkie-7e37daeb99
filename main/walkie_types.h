@@ -27,14 +27,24 @@ typedef enum {
 } walkie_ui_mode_t;
 
 typedef enum {
-    APP_TX_WIFI = 0,
-    APP_RX_WIFI,
-    APP_TEXT,
+    APP_RCAR = 0,
     APP_BUTTONS,
     APP_LIGHTS,
     APP_KID,
     APP_COUNT,
 } walkie_app_id_t;
+
+typedef enum {
+    RCAR_SELECT_WEB = 0,
+    RCAR_SELECT_WALKIE,
+    RCAR_SELECT_COUNT,
+} walkie_rcar_select_t;
+
+typedef enum {
+    RCAR_MODE_MENU = 0,
+    RCAR_MODE_WEB,
+    RCAR_MODE_WALKIE,
+} walkie_rcar_mode_t;
 
 typedef enum {
     SET_LIMIT60 = 0,
@@ -95,6 +105,13 @@ typedef struct {
     int lights_strobe_hz;
     bool lights_led_const;
     bool lights_laser_const;
+
+    int rcar_select_index;
+    int rcar_mode;
+    int rcar_left_speed;
+    int rcar_right_speed;
+    bool rcar_web_running;
+    int64_t rcar_last_rx_ms;
 
     int64_t big_knob_start_ms;
     int64_t lights_rate_repeat_next_ms;

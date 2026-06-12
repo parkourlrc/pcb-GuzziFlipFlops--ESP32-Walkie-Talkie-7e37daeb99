@@ -13,9 +13,11 @@ idf_component_register(
         esp_driver_i2c
         esp_driver_i2s
         esp_event
+        esp_http_server
         heap
         esp_phy
         esp_netif
+        esp_driver_ledc
         spiffs
         esp_timer
         esp_wifi

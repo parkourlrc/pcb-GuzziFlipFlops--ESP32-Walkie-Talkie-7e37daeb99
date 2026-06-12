@@ -18,6 +18,7 @@
 #include "esp_netif.h"
 #include "esp_now.h"
 #include "esp_ota_ops.h"
+#include "esp_http_server.h"
 #include "esp_spiffs.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -36,6 +37,7 @@
 #include "driver/gpio.h"
 #include "driver/i2s_common.h"
 #include "driver/i2s_std.h"
+#include "driver/ledc.h"
 
 /*
  * Firmware map:
@@ -68,6 +70,9 @@ static const char *TAG = "walkie";
 #define POT_PIN GPIO_NUM_34
 #define BAT_PIN GPIO_NUM_35
 
+#define RCAR_LEFT_PWM_PIN  GPIO_NUM_1
+#define RCAR_RIGHT_PWM_PIN GPIO_NUM_3
+
 #define LOGICAL_CHANNEL_MIN 1
 #define LOGICAL_CHANNEL_MAX 20
 #define FLAG_KID 0x01
@@ -89,6 +94,21 @@ static const char *TAG = "walkie";
 #define HEARTBEAT_MS    650
 #define LINK_TIMEOUT_MS 2200
 #define SCAN_WAIT_MS    95
+
+#define RCAR_AP_SSID "ESP32-Tank"
+#define RCAR_WEB_IP_TEXT "192.168.4.1"
+#define RCAR_SERVO_FREQ_HZ 50
+#define RCAR_LEFT_STOP_US 1500
+#define RCAR_RIGHT_STOP_US 1500
+#define RCAR_LEFT_FWD_US 2500
+#define RCAR_LEFT_REV_US 500
+#define RCAR_RIGHT_FWD_US 500
+#define RCAR_RIGHT_REV_US 2500
+#define RCAR_DEADZONE 6
+#define RCAR_BUTTON_SPEED 80
+#define RCAR_CMD_SEND_MS 60
+#define RCAR_STATUS_SEND_MS 180
+#define RCAR_FAILSAFE_MS 650
 
 /* The range telemetry cadence. One line per second is frequent enough to show
  * packet loss trends while keeping serial/flash writes small. */
@@ -128,6 +148,8 @@ static const char *TAG = "walkie";
 #define PKT_HEART     0xB1
 #define PKT_SCAN_REQ  0xB2
 #define PKT_SCAN_RESP 0xB3
+#define PKT_RCAR_DRIVE  0xC1
+#define PKT_RCAR_STATUS 0xC2
 #define PROTO_VERSION 0x02
 
 /**
@@ -187,6 +209,26 @@ typedef struct __attribute__((packed)) {
     uint16_t sample_count;
     uint8_t payload[AUDIO_PAYLOAD_BYTES];
 } walkie_audio_packet_t;
+
+/**
+ * RC car drive/status packet.
+ *
+ * In Walkie mode the grey unit sends PKT_RCAR_DRIVE with signed wheel speeds
+ * from -100 to +100. The black unit applies those speeds to GPIO1/GPIO3 servo
+ * PWM and answers with PKT_RCAR_STATUS so the controller can light its LED and
+ * show LINK ON. Web-server mode does not use ESP-NOW; it runs AP + HTTP locally
+ * on the black walkie instead.
+ */
+typedef struct __attribute__((packed)) {
+    uint8_t type;
+    uint8_t version;
+    uint8_t logical_channel;
+    uint8_t flags;
+    uint16_t seq;
+    int8_t left_speed;
+    int8_t right_speed;
+    uint8_t reserved;
+} walkie_rcar_packet_t;
 
 /**
  * Debounce state for one active-low GPIO button.
@@ -337,6 +379,19 @@ static bool s_adc_ready;
 static bool s_radio_ready;
 static bool s_i2s_tx_ready;
 static bool s_i2s_rx_ready;
+static bool s_wifi_initialized;
+
+/* RC car runtime objects. The web server exists only while black-unit Web mode
+ * is active. Servo PWM is initialized lazily so GPIO1/GPIO3 remain available for
+ * normal UART flashing/logging unless the RC app is actually using them. */
+static httpd_handle_t s_rcar_httpd;
+static esp_netif_t *s_rcar_ap_netif;
+static bool s_rcar_pwm_ready;
+static uint16_t s_rcar_tx_seq;
+static TickType_t s_rcar_last_cmd_tick;
+static TickType_t s_rcar_last_status_tick;
+static int s_rcar_last_sent_left;
+static int s_rcar_last_sent_right;
 
 /* Debug counters can be touched from several tasks, so they use a tiny spinlock
  * instead of the larger app-state mutex. They are quick increment-only paths. */
@@ -355,6 +410,7 @@ static debounced_button_t s_bl_btn;
 static debounced_button_t s_br_btn;
 
 _Static_assert(sizeof(walkie_audio_packet_t) <= RADIO_RX_DATA_MAX, "radio rx buffer too small");
+_Static_assert(sizeof(walkie_rcar_packet_t) <= RADIO_RX_DATA_MAX, "rcar packet too large");
 
 /**
  * Initialize one debounced, active-low button.
@@ -1591,9 +1647,17 @@ static esp_err_t wifi_init_for_espnow(void)
         return err;
     }
 
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "wifi init failed");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "wifi storage failed");
+    if (!s_wifi_initialized) {
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "wifi init failed");
+        ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "wifi storage failed");
+        s_wifi_initialized = true;
+    }
+
+    /* This helper is used both at boot and when leaving RC web-server mode.
+     * Stopping first makes AP->STA transitions deterministic; ESP-IDF returns
+     * an error if Wi-Fi was already stopped, which is harmless here. */
+    (void)esp_wifi_stop();
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi mode failed");
     ESP_RETURN_ON_ERROR(esp_wifi_set_protocol(WIFI_IF_STA,
                                              WIFI_PROTOCOL_11B |
@@ -1644,9 +1708,19 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
  */
 static esp_err_t espnow_init_peer(void)
 {
-    s_radio_rx_queue = xQueueCreate(12, sizeof(radio_rx_item_t));
+    if (s_radio_ready) {
+        return ESP_OK;
+    }
+
     if (s_radio_rx_queue == NULL) {
-        return ESP_ERR_NO_MEM;
+        s_radio_rx_queue = xQueueCreate(12, sizeof(radio_rx_item_t));
+        if (s_radio_rx_queue == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    } else {
+        radio_rx_item_t stale;
+        while (xQueueReceive(s_radio_rx_queue, &stale, 0) == pdTRUE) {
+        }
     }
 
     ESP_RETURN_ON_ERROR(esp_now_init(), TAG, "esp-now init failed");
@@ -1802,6 +1876,274 @@ static void state_set_link_seen(TickType_t now_tick, int8_t rssi)
 }
 
 /**
+ * Return whether this firmware build is allowed to drive the RC car PWM pins.
+ *
+ * GPIO1/GPIO3 are only wired out for the black walkie. The grey walkie can open
+ * the same RC app, but in Walkie mode it behaves as the handheld controller and
+ * never attempts to attach LEDC PWM to its UART pins.
+ */
+static bool rcar_has_servo_output(void)
+{
+#if CONFIG_WALKIE_BOARD_BLACK
+    return true;
+#else
+    return false;
+#endif
+}
+
+/**
+ * Convert a percentage speed into a softer near-center response.
+ *
+ * This integer curve approximates the MicroPython EXPO behavior without pulling
+ * floating-point math into the hot path. Small button/web joystick movement is
+ * less jumpy, while full-scale input still reaches full servo pulse width.
+ */
+static int rcar_expo_map(int speed)
+{
+    int sign = speed < 0 ? -1 : 1;
+    int mag = abs(speed);
+    int curved = (mag * (65 + ((35 * mag) / 100)) + 50) / 100;
+    return sign * walkie_clamp_int(curved, 0, 100);
+}
+
+/**
+ * Map a signed wheel speed to a continuous-rotation servo pulse width.
+ *
+ * The right side is intentionally reversed because the two sides of a tank/RC
+ * drivetrain are mirrored. The constants match the user's MicroPython prototype.
+ */
+static int rcar_speed_to_us(int speed, int stop_us, int fwd_us, int rev_us)
+{
+    speed = walkie_clamp_int(speed, -100, 100);
+    if (speed > -RCAR_DEADZONE && speed < RCAR_DEADZONE) {
+        return stop_us;
+    }
+
+    speed = rcar_expo_map(speed);
+    if (speed > 0) {
+        return stop_us + ((fwd_us - stop_us) * speed) / 100;
+    }
+
+    int reverse = -speed;
+    return stop_us + ((rev_us - stop_us) * reverse) / 100;
+}
+
+/**
+ * Convert a servo pulse width in microseconds to a 16-bit LEDC duty.
+ *
+ * At 50 Hz the period is 20,000 us. A 16-bit timer gives enough resolution for
+ * smooth MG996/continuous-rotation servo control.
+ */
+static uint32_t rcar_pulse_us_to_duty(int pulse_us)
+{
+    const uint32_t max_duty = (1UL << 16) - 1UL;
+    pulse_us = walkie_clamp_int(pulse_us, 500, 2500);
+    return (uint32_t)(((uint64_t)pulse_us * max_duty) / 20000ULL);
+}
+
+/**
+ * Initialize LEDC PWM on the black walkie's exposed GPIO1/GPIO3 pins.
+ *
+ * GPIO1/GPIO3 are also UART0 TX/RX, so this is done lazily only when the RC car
+ * app needs PWM. Flashing still works normally because the pins are untouched at
+ * boot and during regular walkie use.
+ */
+static esp_err_t rcar_pwm_init(void)
+{
+    if (!rcar_has_servo_output()) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (s_rcar_pwm_ready) {
+        return ESP_OK;
+    }
+
+    ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .timer_num = LEDC_TIMER_0,
+        .duty_resolution = LEDC_TIMER_16_BIT,
+        .freq_hz = RCAR_SERVO_FREQ_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), TAG, "rcar ledc timer failed");
+
+    ledc_channel_config_t left = {
+        .gpio_num = RCAR_LEFT_PWM_PIN,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = rcar_pulse_us_to_duty(RCAR_LEFT_STOP_US),
+        .hpoint = 0,
+    };
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&left), TAG, "rcar left ledc failed");
+
+    ledc_channel_config_t right = {
+        .gpio_num = RCAR_RIGHT_PWM_PIN,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_1,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = rcar_pulse_us_to_duty(RCAR_RIGHT_STOP_US),
+        .hpoint = 0,
+    };
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&right), TAG, "rcar right ledc failed");
+
+    s_rcar_pwm_ready = true;
+    return ESP_OK;
+}
+
+/**
+ * Write one pulse width to one LEDC servo channel.
+ */
+static void rcar_set_pwm_us(ledc_channel_t channel, int pulse_us)
+{
+    uint32_t duty = rcar_pulse_us_to_duty(pulse_us);
+    ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, duty));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_update_duty(LEDC_LOW_SPEED_MODE, channel));
+}
+
+/**
+ * Apply signed left/right wheel speeds to the RC drivetrain.
+ *
+ * On black firmware this updates the physical PWM outputs. On grey firmware it
+ * only updates the UI snapshot, because the grey unit is the controller.
+ */
+static void rcar_set_drive(int left_speed, int right_speed, int64_t now_ms)
+{
+    left_speed = walkie_clamp_int(left_speed, -100, 100);
+    right_speed = walkie_clamp_int(right_speed, -100, 100);
+
+    if (rcar_has_servo_output()) {
+        if (rcar_pwm_init() == ESP_OK) {
+            int left_us = rcar_speed_to_us(left_speed, RCAR_LEFT_STOP_US, RCAR_LEFT_FWD_US, RCAR_LEFT_REV_US);
+            int right_us = rcar_speed_to_us(right_speed, RCAR_RIGHT_STOP_US, RCAR_RIGHT_FWD_US, RCAR_RIGHT_REV_US);
+            rcar_set_pwm_us(LEDC_CHANNEL_0, left_us);
+            rcar_set_pwm_us(LEDC_CHANNEL_1, right_us);
+        }
+    }
+
+    if (s_state_lock != NULL) {
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        s_app.extra.rcar_left_speed = left_speed;
+        s_app.extra.rcar_right_speed = right_speed;
+        if (now_ms > 0) {
+            s_app.extra.rcar_last_rx_ms = now_ms;
+        }
+        xSemaphoreGive(s_state_lock);
+    }
+}
+
+/**
+ * Immediately command both RC drive servos to neutral/stop.
+ */
+static void rcar_hard_stop(void)
+{
+    rcar_set_drive(0, 0, esp_timer_get_time() / 1000);
+}
+
+/**
+ * Mix web joystick X/Y into left/right tank-drive speeds.
+ *
+ * This mirrors the MicroPython arcade_mix(): up/down controls forward/reverse
+ * and left/right adds differential turn.
+ */
+static void rcar_arcade_mix(int x, int y, int *left_out, int *right_out)
+{
+    int forward = -walkie_clamp_int(y, -100, 100);
+    int turn = walkie_clamp_int(x, -100, 100);
+    int left = forward + turn;
+    int right = forward - turn;
+    int scale = abs(left);
+
+    if (abs(right) > scale) {
+        scale = abs(right);
+    }
+    if (scale < 100) {
+        scale = 100;
+    }
+
+    *left_out = walkie_clamp_int((left * 100) / scale, -100, 100);
+    *right_out = walkie_clamp_int((right * 100) / scale, -100, 100);
+}
+
+/**
+ * Send one RC drive/status packet to the paired walkie over ESP-NOW.
+ */
+static void rcar_send_packet(uint8_t type, uint8_t logical_channel, int left_speed, int right_speed)
+{
+    walkie_rcar_packet_t packet = {
+        .type = type,
+        .version = PROTO_VERSION,
+        .logical_channel = logical_channel,
+        .flags = 0,
+        .seq = s_rcar_tx_seq++,
+        .left_speed = (int8_t)walkie_clamp_int(left_speed, -100, 100),
+        .right_speed = (int8_t)walkie_clamp_int(right_speed, -100, 100),
+        .reserved = 0,
+    };
+
+    debug_stats_inc(DBG_TX_CTRL);
+    send_packet_raw(&packet, sizeof(packet));
+}
+
+/**
+ * Handle an RC car ESP-NOW packet.
+ *
+ * Drive packets are accepted only while the RC app is in Walkie mode. The black
+ * unit turns drive packets into PWM and answers with status. The grey unit uses
+ * status packets as its connection indicator.
+ */
+static bool rcar_handle_packet(const radio_rx_item_t *item, TickType_t now_tick)
+{
+    if (item->len != sizeof(walkie_rcar_packet_t)) {
+        debug_stats_inc(DBG_RX_BAD_PROTO);
+        return true;
+    }
+
+    const walkie_rcar_packet_t *packet = (const walkie_rcar_packet_t *)item->data;
+    bool active = false;
+    bool is_black = rcar_has_servo_output();
+    uint8_t channel = 0;
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    active = (s_app.ui_mode == MODE_APP_VIEW &&
+              s_app.selected_app == APP_RCAR &&
+              s_app.extra.rcar_mode == RCAR_MODE_WALKIE &&
+              packet->logical_channel == (uint8_t)s_app.current_channel);
+    channel = (uint8_t)s_app.current_channel;
+    xSemaphoreGive(s_state_lock);
+
+    if (!active) {
+        debug_stats_inc(DBG_RX_WRONG_CHANNEL);
+        return true;
+    }
+
+    debug_stats_inc(DBG_RX_CTRL);
+    state_set_link_seen(now_tick, item->rssi);
+
+    if (packet->type == PKT_RCAR_DRIVE && is_black) {
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        rcar_set_drive(packet->left_speed, packet->right_speed, now_ms);
+        if ((now_tick - s_rcar_last_status_tick) >= pdMS_TO_TICKS(RCAR_STATUS_SEND_MS)) {
+            s_rcar_last_status_tick = now_tick;
+            rcar_send_packet(PKT_RCAR_STATUS, channel, packet->left_speed, packet->right_speed);
+        }
+        return true;
+    }
+
+    if (packet->type == PKT_RCAR_STATUS && !is_black) {
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        s_app.extra.rcar_left_speed = packet->left_speed;
+        s_app.extra.rcar_right_speed = packet->right_speed;
+        s_app.extra.rcar_last_rx_ms = esp_timer_get_time() / 1000;
+        xSemaphoreGive(s_state_lock);
+        return true;
+    }
+
+    return true;
+}
+
+/**
  * Decode an accepted audio packet and push it toward playback.
  *
  * Sequence numbers are checked before decode. If one or two packets are missing,
@@ -1900,6 +2242,10 @@ static bool handle_radio_item(const radio_rx_item_t *item, TickType_t now_tick, 
     if (item->data[1] != PROTO_VERSION) {
         debug_stats_inc(DBG_RX_BAD_PROTO);
         return false;
+    }
+
+    if (type == PKT_RCAR_DRIVE || type == PKT_RCAR_STATUS) {
+        return rcar_handle_packet(item, now_tick);
     }
 
     if (type == PKT_HEART) {
@@ -2187,7 +2533,16 @@ static void update_outputs(int64_t now_ms)
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
     talking = ((s_app.ui_mode == MODE_PTT || s_app.ui_mode == MODE_KID) && s_app.ptt_down);
 
-    if (s_app.ui_mode == MODE_APP_VIEW && s_app.selected_app == APP_LIGHTS) {
+    if (s_app.ui_mode == MODE_APP_VIEW && s_app.selected_app == APP_RCAR) {
+        if (s_app.extra.rcar_mode == RCAR_MODE_WEB) {
+            led_on = s_app.extra.rcar_web_running;
+        } else if (s_app.extra.rcar_mode == RCAR_MODE_WALKIE) {
+            led_on = link_is_connected_locked(xTaskGetTickCount());
+        } else {
+            led_on = false;
+        }
+        laser_on = false;
+    } else if (s_app.ui_mode == MODE_APP_VIEW && s_app.selected_app == APP_LIGHTS) {
         walkie_light_outputs_t lights = compute_light_outputs_locked(now_ms);
         led_on = lights.led_on;
         laser_on = lights.laser_on;
@@ -2345,6 +2700,341 @@ static bool auto_scan_channels(void)
     xSemaphoreGive(s_state_lock);
 
     return found;
+}
+
+static const char s_rcar_web_page[] =
+    "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,user-scalable=no\">"
+    "<title>ESP32 Tank</title><style>"
+    "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}body{margin:0;padding:14px;font-family:Arial,sans-serif;background:#0f172a;color:#fff;touch-action:none}"
+    ".wrap{max-width:720px;margin:auto}h1{text-align:center;font-size:1.35rem;margin:8px 0}.sub{text-align:center;color:#cbd5e1;margin-bottom:12px}"
+    ".top{display:flex;gap:10px;align-items:center}.status{flex:1;background:#1e293b;border-radius:16px;padding:12px;text-align:center;font-weight:bold;line-height:1.5}"
+    "button{border:0;border-radius:14px;padding:14px;background:#334155;color:white;font-weight:bold;font-size:1rem}.stop{background:#b91c1c;min-width:120px}"
+    ".card{background:#1e293b;border-radius:22px;padding:14px;margin-top:12px;text-align:center}.joy{position:relative;width:min(300px,86vw);height:min(300px,86vw);margin:auto;border-radius:28px;background:linear-gradient(#334155,#111827);border:2px solid #64748b}"
+    ".h{position:absolute;left:14px;right:14px;top:50%;height:2px;background:#94a3b8}.v{position:absolute;top:14px;bottom:14px;left:50%;width:2px;background:#94a3b8}"
+    ".thumb{position:absolute;left:50%;top:50%;width:86px;height:86px;margin:-43px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#67e8f9,#0284c7);border:4px solid #e0f2fe;box-shadow:0 8px 18px #0008}"
+    ".edge{position:absolute;color:#cbd5e1;font-size:.8rem}.t{top:8px;left:50%;transform:translateX(-50%)}.b{bottom:8px;left:50%;transform:translateX(-50%)}.l{left:10px;top:50%;transform:translateY(-50%)}.r{right:10px;top:50%;transform:translateY(-50%)}"
+    ".quick{margin-top:14px;display:grid;grid-template-columns:1fr 1fr;gap:10px}.read{margin-top:12px;color:#38bdf8;font-weight:bold}.hint{color:#94a3b8;font-size:.88rem;margin-top:12px;line-height:1.4}"
+    "</style></head><body><div class=\"wrap\"><h1>ESP32 Arcade Drive</h1><div class=\"sub\">GPIO1 left servo | GPIO3 right servo</div>"
+    "<div class=\"top\"><div class=\"status\">X <span id=\"x\">0</span> | Y <span id=\"y\">0</span><br>L <span id=\"ls\">0</span> | R <span id=\"rs\">0</span></div><button class=\"stop\" onclick=\"hardStop()\">HARD STOP</button></div>"
+    "<div class=\"card\"><div class=\"joy\" id=\"joy\"><div class=\"h\"></div><div class=\"v\"></div><div class=\"edge t\">FORWARD</div><div class=\"edge b\">REVERSE</div><div class=\"edge l\">LEFT</div><div class=\"edge r\">RIGHT</div><div class=\"thumb\" id=\"thumb\"></div></div>"
+    "<div class=\"read\">Left <span id=\"lt\">STOP</span> | Right <span id=\"rt\">STOP</span></div>"
+    "<div class=\"quick\"><button onclick=\"quick(0,-80)\">Forward</button><button onclick=\"quick(0,80)\">Reverse</button><button onclick=\"quick(-80,0)\">Pivot Left</button><button onclick=\"quick(80,0)\">Pivot Right</button></div>"
+    "<div class=\"hint\">Drag the joystick. Releasing returns to neutral and stops both wheels.</div></div></div>"
+    "<script>"
+    "let jx=0,jy=0,last='',timer=0;const joy=document.getElementById('joy'),thumb=document.getElementById('thumb');"
+    "function c(v,a,b){return Math.max(a,Math.min(b,v))}function mix(x,y){let f=-y,t=x,l=f+t,r=f-t,m=Math.max(Math.abs(l),Math.abs(r),100);return{l:Math.round(l*100/m),r:Math.round(r*100/m)}}"
+    "function lab(v){return v>6?'FWD '+v:v<-6?'REV '+v:'STOP'}function ui(){let m=mix(jx,jy);document.getElementById('x').innerText=jx;document.getElementById('y').innerText=jy;document.getElementById('ls').innerText=m.l;document.getElementById('rs').innerText=m.r;document.getElementById('lt').innerText=lab(m.l);document.getElementById('rt').innerText=lab(m.r)}"
+    "function pos(x,y){let s=joy.clientWidth/2-43;thumb.style.left=(joy.clientWidth/2+x*s/100)+'px';thumb.style.top=(joy.clientHeight/2+y*s/100)+'px'}"
+    "function send(now){if(now){go();return}if(timer)return;timer=setTimeout(()=>{timer=0;go()},35)}function go(){let p='/arcade?x='+jx+'&y='+jy;if(p===last)return;last=p;fetch(p).catch(()=>{})}"
+    "function hardStop(){jx=0;jy=0;pos(0,0);ui();last='';fetch('/stop').catch(()=>{})}function quick(x,y){jx=c(x,-100,100);jy=c(y,-100,100);pos(jx,jy);ui();send(true)}"
+    "let active=false;function point(cx,cy){let r=joy.getBoundingClientRect(),s=r.width/2-43;jx=Math.round(c((cx-r.left-r.width/2)/s,-1,1)*100);jy=Math.round(c((cy-r.top-r.height/2)/s,-1,1)*100);pos(jx,jy);ui();send(false)}"
+    "function end(){if(!active)return;active=false;jx=0;jy=0;pos(0,0);ui();send(true)}joy.onmousedown=e=>{active=true;point(e.clientX,e.clientY)};window.onmousemove=e=>{if(active)point(e.clientX,e.clientY)};window.onmouseup=end;"
+    "joy.addEventListener('touchstart',e=>{e.preventDefault();active=true;point(e.touches[0].clientX,e.touches[0].clientY)},{passive:false});joy.addEventListener('touchmove',e=>{e.preventDefault();if(active)point(e.touches[0].clientX,e.touches[0].clientY)},{passive:false});window.addEventListener('touchend',end);window.addEventListener('touchcancel',end);pos(0,0);ui();"
+    "</script></body></html>";
+
+/**
+ * Parse an integer query parameter from an ESP-IDF HTTP request.
+ */
+static int rcar_http_query_int(httpd_req_t *req, const char *key, int fallback)
+{
+    char query[96];
+    char value[16];
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
+        return fallback;
+    }
+    if (httpd_query_key_value(query, key, value, sizeof(value)) != ESP_OK) {
+        return fallback;
+    }
+    return atoi(value);
+}
+
+/**
+ * Serve the RC car joystick web UI.
+ */
+static esp_err_t rcar_http_root_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, s_rcar_web_page, HTTPD_RESP_USE_STRLEN);
+}
+
+/**
+ * Handle /arcade?x=&y= joystick commands from the web page.
+ */
+static esp_err_t rcar_http_arcade_handler(httpd_req_t *req)
+{
+    int left = 0;
+    int right = 0;
+    int x = rcar_http_query_int(req, "x", 0);
+    int y = rcar_http_query_int(req, "y", 0);
+    char response[48];
+
+    rcar_arcade_mix(x, y, &left, &right);
+    rcar_set_drive(left, right, esp_timer_get_time() / 1000);
+
+    snprintf(response, sizeof(response), "{\"ok\":true,\"left\":%d,\"right\":%d}", left, right);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, response);
+}
+
+/**
+ * Handle /stop from the web page and force neutral PWM.
+ */
+static esp_err_t rcar_http_stop_handler(httpd_req_t *req)
+{
+    rcar_hard_stop();
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true,\"stopped\":true}");
+}
+
+/**
+ * Deinitialize ESP-NOW before switching Wi-Fi into AP/web-server mode.
+ */
+static void rcar_deinit_espnow(void)
+{
+    if (!s_radio_ready) {
+        return;
+    }
+
+    s_radio_ready = false;
+    esp_now_unregister_recv_cb();
+    esp_err_t err = esp_now_deinit();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp-now deinit for RC web mode failed: %s", esp_err_to_name(err));
+    }
+}
+
+/**
+ * Start the black walkie's RC web server.
+ *
+ * ESP-NOW is paused because AP web control needs normal Wi-Fi AP mode. Leaving
+ * the web screen restores STA + ESP-NOW so normal walkie/RCar Walkie modes work
+ * again.
+ */
+static esp_err_t rcar_start_web_mode(void)
+{
+    if (!rcar_has_servo_output()) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    ESP_RETURN_ON_ERROR(rcar_pwm_init(), TAG, "rcar pwm init failed");
+    rcar_hard_stop();
+    rcar_deinit_espnow();
+    (void)esp_wifi_stop();
+
+    if (s_rcar_ap_netif == NULL) {
+        s_rcar_ap_netif = esp_netif_create_default_wifi_ap();
+        if (s_rcar_ap_netif == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_AP), TAG, "rcar wifi ap mode failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_protocol(WIFI_IF_AP,
+                                             WIFI_PROTOCOL_11B |
+                                             WIFI_PROTOCOL_11G |
+                                             WIFI_PROTOCOL_11N),
+                        TAG, "rcar ap protocol failed");
+
+    wifi_config_t ap_config = {0};
+    strncpy((char *)ap_config.ap.ssid, RCAR_AP_SSID, sizeof(ap_config.ap.ssid) - 1);
+    ap_config.ap.ssid_len = strlen(RCAR_AP_SSID);
+    ap_config.ap.channel = 1;
+    ap_config.ap.max_connection = 2;
+    ap_config.ap.authmode = WIFI_AUTH_OPEN;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_config), TAG, "rcar ap config failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "rcar ap start failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_max_tx_power(WIFI_MAX_TX_POWER_QDBM), TAG, "rcar ap tx power failed");
+
+    if (s_rcar_httpd == NULL) {
+        httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+        config.lru_purge_enable = true;
+        ESP_RETURN_ON_ERROR(httpd_start(&s_rcar_httpd, &config), TAG, "rcar http start failed");
+
+        httpd_uri_t root = {
+            .uri = "/",
+            .method = HTTP_GET,
+            .handler = rcar_http_root_handler,
+        };
+        httpd_uri_t arcade = {
+            .uri = "/arcade",
+            .method = HTTP_GET,
+            .handler = rcar_http_arcade_handler,
+        };
+        httpd_uri_t stop = {
+            .uri = "/stop",
+            .method = HTTP_GET,
+            .handler = rcar_http_stop_handler,
+        };
+        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_rcar_httpd, &root), TAG, "rcar http root failed");
+        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_rcar_httpd, &arcade), TAG, "rcar http arcade failed");
+        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_rcar_httpd, &stop), TAG, "rcar http stop failed");
+    }
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_app.extra.rcar_web_running = true;
+    s_app.extra.rcar_last_rx_ms = esp_timer_get_time() / 1000;
+    xSemaphoreGive(s_state_lock);
+
+    ESP_LOGI(TAG, "RC car AP started: SSID=%s URL=http://%s", RCAR_AP_SSID, RCAR_WEB_IP_TEXT);
+    return ESP_OK;
+}
+
+/**
+ * Stop RC web mode and restore ESP-NOW station mode.
+ */
+static void rcar_stop_web_mode(bool restore_espnow)
+{
+    rcar_hard_stop();
+
+    if (s_rcar_httpd != NULL) {
+        httpd_stop(s_rcar_httpd);
+        s_rcar_httpd = NULL;
+    }
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_app.extra.rcar_web_running = false;
+    xSemaphoreGive(s_state_lock);
+
+    if (restore_espnow) {
+        esp_err_t err = wifi_init_for_espnow();
+        if (err == ESP_OK) {
+            err = espnow_init_peer();
+        }
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "failed to restore ESP-NOW after RC web mode: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+/**
+ * Prepare Walkie-mode RC operation.
+ *
+ * Black initializes the PWM receiver side. Grey resets controller send cadence.
+ */
+static void rcar_start_walkie_mode(void)
+{
+    if (!s_radio_ready) {
+        esp_err_t err = wifi_init_for_espnow();
+        if (err == ESP_OK) {
+            err = espnow_init_peer();
+        }
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "failed to start RC walkie radio: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (rcar_has_servo_output()) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(rcar_pwm_init());
+        rcar_hard_stop();
+    }
+
+    s_rcar_last_cmd_tick = 0;
+    s_rcar_last_status_tick = 0;
+    s_rcar_last_sent_left = 999;
+    s_rcar_last_sent_right = 999;
+}
+
+/**
+ * Convert held grey walkie buttons into signed per-side wheel speeds.
+ */
+static int rcar_button_axis(bool forward_button, bool reverse_button)
+{
+    if (forward_button && !reverse_button) {
+        return RCAR_BUTTON_SPEED;
+    }
+    if (reverse_button && !forward_button) {
+        return -RCAR_BUTTON_SPEED;
+    }
+    return 0;
+}
+
+/**
+ * Service RC Walkie mode once per control loop.
+ *
+ * Grey sends button-derived drive packets. Black applies received packets and
+ * fails safe to neutral if the controller stops sending.
+ */
+static void rcar_service_walkie_mode(int64_t now_ms, TickType_t now_tick)
+{
+    bool active = false;
+    bool is_black = rcar_has_servo_output();
+    uint8_t channel = 0;
+    int left = 0;
+    int right = 0;
+    int64_t last_rx_ms = 0;
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    active = (s_app.ui_mode == MODE_APP_VIEW &&
+              s_app.selected_app == APP_RCAR &&
+              s_app.extra.rcar_mode == RCAR_MODE_WALKIE);
+    channel = (uint8_t)s_app.current_channel;
+    if (!is_black && active) {
+        left = rcar_button_axis(s_app.tl_down, s_app.bl_down);
+        right = rcar_button_axis(s_app.tr_down, s_app.br_down);
+        s_app.extra.rcar_left_speed = left;
+        s_app.extra.rcar_right_speed = right;
+    }
+    last_rx_ms = s_app.extra.rcar_last_rx_ms;
+    xSemaphoreGive(s_state_lock);
+
+    if (!active) {
+        return;
+    }
+
+    if (!is_black) {
+        bool changed = left != s_rcar_last_sent_left || right != s_rcar_last_sent_right;
+        if (changed || (now_tick - s_rcar_last_cmd_tick) >= pdMS_TO_TICKS(RCAR_CMD_SEND_MS)) {
+            s_rcar_last_cmd_tick = now_tick;
+            s_rcar_last_sent_left = left;
+            s_rcar_last_sent_right = right;
+            rcar_send_packet(PKT_RCAR_DRIVE, channel, left, right);
+        }
+        return;
+    }
+
+    if (last_rx_ms > 0 && (now_ms - last_rx_ms) > RCAR_FAILSAFE_MS) {
+        int current_left = 0;
+        int current_right = 0;
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        current_left = s_app.extra.rcar_left_speed;
+        current_right = s_app.extra.rcar_right_speed;
+        xSemaphoreGive(s_state_lock);
+
+        if (current_left != 0 || current_right != 0) {
+            rcar_hard_stop();
+        }
+    }
+}
+
+/**
+ * Service RC Web mode once per control loop.
+ *
+ * If a browser disappears while commanding motion, this timeout returns both
+ * servos to neutral.
+ */
+static void rcar_service_web_mode(int64_t now_ms)
+{
+    bool active = false;
+    int current_left = 0;
+    int current_right = 0;
+    int64_t last_rx_ms = 0;
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    active = (s_app.ui_mode == MODE_APP_VIEW &&
+              s_app.selected_app == APP_RCAR &&
+              s_app.extra.rcar_mode == RCAR_MODE_WEB &&
+              s_app.extra.rcar_web_running);
+    current_left = s_app.extra.rcar_left_speed;
+    current_right = s_app.extra.rcar_right_speed;
+    last_rx_ms = s_app.extra.rcar_last_rx_ms;
+    xSemaphoreGive(s_state_lock);
+
+    if (active && (current_left != 0 || current_right != 0) &&
+        last_rx_ms > 0 && (now_ms - last_rx_ms) > RCAR_FAILSAFE_MS) {
+        rcar_hard_stop();
+    }
 }
 
 /**
@@ -2575,6 +3265,10 @@ static void control_task(void *arg)
         bool br_evt = button_pressed(&s_br_btn, now_ms);
         bool do_scan = false;
         bool do_log_dump = false;
+        bool do_rcar_start_web = false;
+        bool do_rcar_stop_web = false;
+        bool do_rcar_start_walkie = false;
+        bool do_rcar_stop_drive = false;
         bool reset_rx = false;
         bool animate_apps = false;
         int anim_old = 0;
@@ -2667,7 +3361,58 @@ static void control_task(void *arg)
                 s_app.ui_mode = MODE_APPS;
             }
         } else if (s_app.ui_mode == MODE_APP_VIEW) {
-            if (s_app.selected_app == APP_LIGHTS) {
+            if (s_app.selected_app == APP_RCAR) {
+                if (s_app.extra.rcar_mode == RCAR_MODE_MENU) {
+                    if (tl_evt || tr_evt) {
+                        s_app.extra.rcar_select_index =
+                            walkie_wrap_index(s_app.extra.rcar_select_index + (tr_evt ? 1 : -1), RCAR_SELECT_COUNT);
+                    }
+                    if (ok_evt) {
+                        if (s_app.extra.rcar_select_index == RCAR_SELECT_WEB) {
+                            if (rcar_has_servo_output()) {
+                                s_app.extra.rcar_mode = RCAR_MODE_WEB;
+                                s_app.extra.rcar_web_running = false;
+                                s_app.extra.rcar_left_speed = 0;
+                                s_app.extra.rcar_right_speed = 0;
+                                clear_link_locked();
+                                reset_rx = true;
+                                do_rcar_start_web = true;
+                            }
+                        } else {
+                            s_app.extra.rcar_mode = RCAR_MODE_WALKIE;
+                            s_app.extra.rcar_left_speed = 0;
+                            s_app.extra.rcar_right_speed = 0;
+                            s_app.extra.rcar_last_rx_ms = 0;
+                            clear_link_locked();
+                            reset_rx = true;
+                            do_rcar_start_walkie = true;
+                        }
+                    }
+                    if (bl_evt) {
+                        s_app.ui_mode = MODE_APPS;
+                    }
+                } else if (s_app.extra.rcar_mode == RCAR_MODE_WEB) {
+                    if (bl_evt) {
+                        s_app.extra.rcar_mode = RCAR_MODE_MENU;
+                        s_app.extra.rcar_web_running = false;
+                        s_app.extra.rcar_left_speed = 0;
+                        s_app.extra.rcar_right_speed = 0;
+                        clear_link_locked();
+                        reset_rx = true;
+                        do_rcar_stop_web = true;
+                    }
+                } else if (s_app.extra.rcar_mode == RCAR_MODE_WALKIE) {
+                    if (ok_evt) {
+                        s_app.extra.rcar_mode = RCAR_MODE_MENU;
+                        s_app.extra.rcar_left_speed = 0;
+                        s_app.extra.rcar_right_speed = 0;
+                        s_app.extra.rcar_last_rx_ms = 0;
+                        clear_link_locked();
+                        reset_rx = true;
+                        do_rcar_stop_drive = true;
+                    }
+                }
+            } else if (s_app.selected_app == APP_LIGHTS) {
                 if (tl_evt) {
                     if (lights_rate_selected_locked()) {
                         lights_increment_rate_locked();
@@ -2731,6 +3476,32 @@ static void control_task(void *arg)
         if (do_log_dump) {
             field_log_dump_over_serial();
         }
+
+        if (do_rcar_start_web) {
+            esp_err_t start_err = rcar_start_web_mode();
+            if (start_err != ESP_OK) {
+                ESP_LOGW(TAG, "RC car web mode failed: %s", esp_err_to_name(start_err));
+                xSemaphoreTake(s_state_lock, portMAX_DELAY);
+                s_app.extra.rcar_mode = RCAR_MODE_MENU;
+                s_app.extra.rcar_web_running = false;
+                xSemaphoreGive(s_state_lock);
+            }
+        }
+
+        if (do_rcar_stop_web) {
+            rcar_stop_web_mode(true);
+        }
+
+        if (do_rcar_start_walkie) {
+            rcar_start_walkie_mode();
+        }
+
+        if (do_rcar_stop_drive) {
+            rcar_hard_stop();
+        }
+
+        rcar_service_walkie_mode(now_ms, now_tick);
+        rcar_service_web_mode(now_ms);
 
         if (animate_apps && walkie_display_ready(&s_display)) {
             walkie_ui_snapshot_t snapshot;
