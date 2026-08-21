@@ -13,7 +13,9 @@ This is a ESP32 walkie talkie that uses WIFi (ESPNOW) for long range communicati
 
 This device was framed as a walkie talkie but it can be used as a Wi-Fi/IoT device handheld controller platform. This is the main advantage with WIFI on esp32s as you can connect to a lot of places.
 
+### Demo Video:
 
+[![Watch the demo](https://img.youtube.com/vi/ev2Ch1IWNgw/hqdefault.jpg)](https://youtube.com/shorts/ev2Ch1IWNgw?feature=share)
 
 ### Features
 
